@@ -3,8 +3,8 @@
 #
 #   live.sh publish k=v ...   merge "k: v" lines into the live-session release body (empty v clears the value)
 #   live.sh state <status>    publish a status; a renewal run writes next_status until it takes over
-#   live.sh display           start Xvfb, openbox, x11vnc, noVNC, the phone API and both cloudflared tunnels (background)
-#   live.sh urls              wait for the two tunnel URLs, check the edge serves them, export LIVE_URL / LIVE_API
+#   live.sh display           start Xvfb, openbox, x11vnc, noVNC, the phone API and one cloudflared tunnel (front.py routes /api) (background)
+#   live.sh urls              wait for the tunnel URL, check the edge serves them, export LIVE_URL / LIVE_API
 #   live.sh boot              boot like emulator-test.sh (headless): snapshot if a cached AVD was restored, else cold boot
 #                             and save the "live" snapshot; DarkROM failure -> diagnostics + stock image fallback
 #   live.sh golive <minutes> publish status live with both URLs and the expiry (the phone is usable from here)
@@ -24,6 +24,7 @@ REL=live-session
 VNC_PORT=5900
 WEB_PORT=6080
 API_PORT=8091
+FRONT_PORT=8090
 DISPLAY_NUM=:1
 SCREEN_W=${SCREEN_W:-720}          # Xvfb size = the scrcpy window (1080x2400 device scaled to 1600 high)
 SCREEN_H=${SCREEN_H:-1600}
@@ -109,11 +110,12 @@ display() {
   # The emulator runs headless (the proven test.yml path); scrcpy mirrors it onto the display once adb sees it.
   ADB="${ADB:-$adb}" nohup "$0" mirror > "$L/mirror.log" 2>&1 &
   echo $! > "$L/mirror.pid"
-  nohup cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:$WEB_PORT" > "$L/cloudflared.log" 2>&1 &
-  echo $! > "$L/cf.pid"
-  nohup cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:$API_PORT" > "$L/cloudflared-api.log" 2>&1 &
-  echo $! > "$L/cf-api.pid"
-  log "display $DISPLAY_NUM, VNC, noVNC :$WEB_PORT, phone API :$API_PORT and two tunnels starting"
+  # ONE quick tunnel for both screen and API (two per run got HTTP 429 from trycloudflare, live #7).
+  nohup python3 "$(dirname "$0")/front.py" --port "$FRONT_PORT" --api "$API_PORT" --web "$WEB_PORT" \
+    > "$L/front.log" 2>&1 &
+  echo $! > "$L/front.pid"
+  start_tunnel
+  log "display $DISPLAY_NUM, VNC, noVNC :$WEB_PORT, phone API :$API_PORT, front :$FRONT_PORT, tunnel starting"
 }
 
 # scrcpy window filling the Xvfb display; restarted whenever it exits (device not up yet, reboot, crash).
@@ -134,16 +136,32 @@ mirror() {
 
 tunnel_url() { grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$1" 2>/dev/null | head -n1; }
 
+start_tunnel() {
+  nohup cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:$FRONT_PORT" >> "$L/cloudflared.log" 2>&1 &
+  echo $! > "$L/cf.pid"
+}
+
 urls() {
-  local u="" a=""
-  for _ in $(seq 1 90); do
-    u="$(tunnel_url "$L/cloudflared.log")"; a="$(tunnel_url "$L/cloudflared-api.log")"
-    [ -n "$u" ] && [ -n "$a" ] && break; sleep 1
+  local u="" a="" try wait
+  # trycloudflare answers 429 when busy; back off and ask again instead of failing the run.
+  for try in 1 2 3 4 5 6; do
+    for _ in $(seq 1 60); do
+      u="$(tunnel_url "$L/cloudflared.log")"; [ -n "$u" ] && break
+      grep -q 'status_code="429\|429 Too Many\|Tunnelstore request failed' "$L/cloudflared.log" 2>/dev/null && break
+      kill -0 "$(cat "$L/cf.pid" 2>/dev/null)" 2>/dev/null || break
+      sleep 1
+    done
+    [ -n "$u" ] && break
+    wait=$(( try * 20 ))
+    log "tunnel attempt $try failed; retrying in ${wait}s"; tail -n 5 "$L/cloudflared.log" || true
+    kill "$(cat "$L/cf.pid" 2>/dev/null)" 2>/dev/null || true
+    mv "$L/cloudflared.log" "$L/cloudflared.$try.log" 2>/dev/null || true
+    sleep "$wait"; start_tunnel
   done
   [ -n "$u" ] || { tail -n 30 "$L/cloudflared.log"; return 1; }
+  a="$u/api"
   for _ in $(seq 1 45); do curl -fsS -o /dev/null "$u/vnc.html" && break; sleep 2; done
-  if [ -n "$a" ]; then for _ in $(seq 1 30); do curl -fsS -o /dev/null "$a/" && break; sleep 2; done
-  else log "API tunnel did not come up"; tail -n 20 "$L/cloudflared-api.log"; fi
+  for _ in $(seq 1 30); do curl -fsS -o /dev/null "$a/" && break; sleep 2; done
   genv LIVE_URL "$u/vnc.html?autoconnect=1&resize=scale&reconnect=1&show_dot=1"
   genv LIVE_API "$a"
   log "screen $u, api ${a:-none}"
@@ -469,7 +487,7 @@ shutdown() {
     publish "next_status=failed"
   fi
   kill_emu
-  for p in mirror cf cf-api api; do kill "$(cat "$L/$p.pid" 2>/dev/null)" 2>/dev/null || true; done
+  for p in mirror cf front api; do kill "$(cat "$L/$p.pid" 2>/dev/null)" 2>/dev/null || true; done
   pkill -f scrcpy || true
   pkill -f websockify || true
   pkill x11vnc || true
