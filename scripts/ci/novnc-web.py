@@ -59,7 +59,8 @@ WATCHDOG = r"""<!-- DarkROM live: loading watchdog (scripts/ci/novnc-web.py) -->
     }
     setTimeout(tick, 1000);
   }
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', tick); else tick();
+  // not DOMContentLoaded: that waits for the module scripts, i.e. for exactly the thing that is slow
+  (function start() { if (document.body) tick(); else setTimeout(start, 200); })();
 })();
 </script>
 """
@@ -109,7 +110,8 @@ def main():
             bundled = "no entry script found"
 
     if "drLoad" not in html:
-        html = html.replace("</head>", WATCHDOG + "</head>", 1)
+        # first thing in <head>: a classic script after a pending stylesheet would wait for that stylesheet
+        html = re.sub(r"(<head[^>]*>)", lambda m: m.group(1) + "\n" + WATCHDOG, html, count=1)
     open(page, "w", encoding="utf-8").write(html)
     print("novnc-web: %s -> %s, bundle: %s, watchdog: yes" % (a.src, a.dst, bundled))
 
