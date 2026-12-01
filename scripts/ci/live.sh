@@ -8,7 +8,8 @@
 #   live.sh boot              boot like emulator-test.sh (headless): snapshot if a cached AVD was restored, else cold boot
 #                             and save the "live" snapshot; DarkROM failure -> diagnostics + stock image fallback
 #   live.sh golive <minutes> publish status live with both URLs and the expiry (the phone is usable from here)
-#   live.sh serve <minutes>   keep the session up; renew it (gh workflow run) when the app set "renew: yes"
+#   live.sh serve <minutes>   keep the session up (phone watchdog: restart a crashed/hung/not-ready emulator, same URL);
+#                             renew it (gh workflow run) when the app set "renew: yes"
 #   live.sh mirror            (background, started by display) scrcpy mirror of the headless emulator on the display
 #   live.sh fail <reason>     publish status failed with the reason
 #   live.sh shutdown          publish "ended" (only if this run still owns the session) and stop everything
@@ -100,7 +101,10 @@ display() {
   x11vnc -storepasswd "$(cat "$L/pw")" "$L/vncpass" >/dev/null 2>&1
   x11vnc -display "$DISPLAY_NUM" -rfbauth "$L/vncpass" -localhost -forever -shared -noxdamage -rfbport "$VNC_PORT" \
     -bg -o "$L/x11vnc.log" >/dev/null 2>&1
-  nohup websockify --web /usr/share/novnc "127.0.0.1:$WEB_PORT" "127.0.0.1:$VNC_PORT" > "$L/websockify.log" 2>&1 &
+  # One-file, minified noVNC with a visible loading watchdog (scripts/ci/novnc-web.py); stock noVNC if that fails.
+  local web=/usr/share/novnc
+  if python3 "$(dirname "$0")/novnc-web.py" --src /usr/share/novnc --dst "$L/web" --esbuild "${ESBUILD:-}"; then web="$L/web"; fi
+  nohup websockify --web "$web" "127.0.0.1:$WEB_PORT" "127.0.0.1:$VNC_PORT" > "$L/websockify.log" 2>&1 &
   # Absolute adb path: platform-tools is installed (or restored from cache) into the SDK after this starts.
   local adb=adb sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
   [ -n "$sdk" ] && adb="$sdk/platform-tools/adb"
@@ -241,9 +245,32 @@ launch() {  # launch cold|create|snapshot <sysdir>
 emu_alive() { kill -0 "$(cat "$L/emu.pid" 2>/dev/null)" 2>/dev/null; }
 prop() { timeout 10 adb shell getprop "$1" 2>/dev/null | tr -d '\r'; }
 
-wait_boot() {  # wait_boot <timeout s> [snapshot] -> 0 booted; 1 timeout/exit, 2 snapshot load failed (BOOT_ERR says why)
-  local start; start=$(date +%s); BOOT_ERR=""
-  until [ "$(prop sys.boot_completed)" = 1 ] && [ "$(prop dev.bootcomplete)" = 1 ]; do
+# Ready = really usable, not just "boot_completed": the boot animation has stopped, SystemUI runs and a window
+# (launcher or an app) is resumed on top. A phone stuck on the boot animation never passes this, so it is
+# never published as live (watchdog, Dark Dec 2026).
+READY_WHY=""
+ready() {
+  local out
+  out="$(timeout 20 adb shell 'echo bc=$(getprop sys.boot_completed); echo dc=$(getprop dev.bootcomplete);
+    echo ba=$(getprop init.svc.bootanim); echo bx=$(getprop service.bootanim.exit); echo ui=$(pidof com.android.systemui);
+    dumpsys activity activities 2>/dev/null | grep -m1 -E "topResumedActivity=ActivityRecord|ResumedActivity: ActivityRecord" | sed "s/^ */fw=/"' 2>/dev/null | tr -d '\r')"
+  READY_WHY="$(printf '%s' "$out" | tr '\n' ' ' | cut -c1-200)"
+  printf '%s\n' "$out" | grep -qx 'bc=1' || return 1
+  printf '%s\n' "$out" | grep -qx 'dc=1' || return 1
+  printf '%s\n' "$out" | grep -qx 'ba=running' && return 1
+  printf '%s\n' "$out" | grep -qE '^ui=[0-9]' || return 1
+  printf '%s\n' "$out" | grep -q '^fw=' || return 1
+  return 0
+}
+
+wait_boot() {  # wait_boot <timeout s> [snapshot] -> 0 ready; 1 timeout/exit, 2 snapshot load failed (BOOT_ERR says why)
+  local start nudged=0; start=$(date +%s); BOOT_ERR=""
+  until ready; do
+    # boot_completed but nothing focused yet (keyguard/screen off after a snapshot restore): wake + home once
+    if [ "$nudged" = 0 ] && [ "$(prop sys.boot_completed)" = 1 ] && [ $(( $(date +%s) - start )) -ge 20 ]; then
+      nudged=1; timeout 10 adb shell input keyevent 224 >/dev/null 2>&1; timeout 10 adb shell wm dismiss-keyguard >/dev/null 2>&1
+      timeout 10 adb shell input keyevent 3 >/dev/null 2>&1
+    fi
     if [ "${2:-}" = snapshot ] && grep -qiE 'failed to load snapshot|snapshot .*(could not|failed|incompatible|invalid)|loading snapshot .* failed' "$L/emulator.log"; then
       BOOT_ERR="snapshot load failed"; log "$BOOT_ERR"; return 2
     fi
@@ -251,12 +278,12 @@ wait_boot() {  # wait_boot <timeout s> [snapshot] -> 0 booted; 1 timeout/exit, 2
       BOOT_ERR="emulator exited: $(grep -iE 'error|fatal|panic' "$L/emulator.log" | tail -n 1 | cut -c1-160)"; log "$BOOT_ERR"; return 1
     fi
     if [ $(( $(date +%s) - start )) -ge "$1" ]; then
-      BOOT_ERR="no boot after $1 s (sys.boot_completed=$(prop sys.boot_completed), dev.bootcomplete=$(prop dev.bootcomplete))"
+      BOOT_ERR="not ready after $1 s ($READY_WHY)"
       log "$BOOT_ERR"; return 1
     fi
     sleep 3
   done
-  log "boot completed in $(( $(date +%s) - start )) s"
+  log "ready in $(( $(date +%s) - start )) s ($READY_WHY)"
 }
 
 # Diagnostics for a failed boot (and, with debug, every boot): job-log groups plus files for the live-diag
@@ -353,7 +380,9 @@ boot() {
       wait_boot 150 snapshot; rc=$?
       if [ $rc -eq 0 ]; then mode=snapshot
       else
-        log "snapshot boot did not work ($BOOT_ERR): proven cold boot instead"
+        log "snapshot boot did not work ($BOOT_ERR): proven cold boot instead; dropping the bad snapshot cache"
+        [ -n "${AVD_KEY:-}" ] && { gh cache delete "$AVD_KEY" >/dev/null 2>&1 && log "deleted cache $AVD_KEY" || true; }
+        SNAPSHOT_CACHED=false
         [ "${DEBUG:-0}" = 1 ] && diag snapshot "$BOOT_ERR"
         kill_emu
       fi
@@ -406,6 +435,35 @@ boot() {
   log "booted ($mode, rom $rom)"
 }
 
+# --- keep the phone online during the session --------------------------------------------------------------
+# The display, noVNC, phone API and tunnel stay up; only the emulator is restarted, so the URL never changes.
+# The release keeps status: live (the app keeps its view) and says phone: restarting / ok.
+RESTARTS=0
+MAX_RESTARTS=${MAX_RESTARTS:-4}
+restart_phone() {  # restart_phone <why> -> 0 ready again, 1 gave up
+  local why="$1" sys="${MODSYS:-}"
+  RESTARTS=$(( RESTARTS + 1 ))
+  log "phone not usable ($why): restart $RESTARTS/$MAX_RESTARTS"
+  [ -s "$L/emulator.log" ] && diag "restart$RESTARTS" "$why" >/dev/null 2>&1
+  publish "phone=restarting" "phone_note=$why (restart $RESTARTS)"
+  kill_emu
+  [ "${ROM_KIND:-darkrom}" = stock ] && sys="$STOCK_SYSDIR"
+  if [ "${ROM_KIND:-darkrom}" = darkrom ] && [ -d "$AVD_DIR/snapshots/live" ]; then
+    launch snapshot "$sys"
+    if wait_boot 150 snapshot; then post_boot; publish "phone=ok" "phone_note=restarted ($why)"; return 0; fi
+    kill_emu
+  fi
+  if cold cold "$sys"; then post_boot; publish "phone=ok" "phone_note=restarted cold ($why)"; return 0; fi
+  kill_emu
+  if [ "${ROM_KIND:-darkrom}" = darkrom ] && ensure_stock && cold cold "$STOCK_SYSDIR"; then
+    post_boot; ROM_KIND=stock
+    publish "rom=stock" "rom_error=DarkROM stopped booting mid-session: $BOOT_ERR" "phone=ok" "phone_note=restarted on stock ($why)"
+    return 0
+  fi
+  kill_emu
+  return 1
+}
+
 # --- session loop with renewal ------------------------------------------------------------------------------
 clamp_minutes() {
   local m="${1:-60}"; m="${m%%.*}"; case "$m" in ''|*[!0-9]*) m=60;; esac
@@ -428,7 +486,7 @@ golive() {
   expiry "$1"; CUR_STATUS=live
   publish "status=live" "run=$RUN" "url=${LIVE_URL:-}" "api=${LIVE_API:-}" "expires=$EXPIRES" "renew=no" \
     "chain=$chain" "boot=${BOOT_MODE:-}" "rom=${ROM_KIND:-darkrom}" "rom_error=${ROM_ERROR:-}" "reason=" \
-    "next_status=" "next_run="
+    "next_status=" "next_run=" "phone=ok" "phone_note="
   log "live (until $EXPIRES)"
 }
 
@@ -451,9 +509,23 @@ serve() {
     echo "- Boot: ${BOOT_MODE:-?}. Online for $m min, until $(date -u -d "@$until_ts" +%H:%M) UTC. Cancel the run to stop early."
   } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
   log "live for $m min (until $EXPIRES)"
+  local bad=0 last_rdy=0 why
   while :; do
     now=$(date +%s)
-    emu_alive || { log "emulator exited"; break; }
+    why=""
+    if ! emu_alive; then why="emulator exited"
+    elif [ $(( now - last_rdy )) -ge 30 ]; then
+      last_rdy=$now
+      if ready; then bad=0; else bad=$(( bad + 1 )); log "phone check $bad/3 failed: $READY_WHY"; fi
+      [ "$bad" -ge 3 ] && why="not ready for 3 checks: $READY_WHY"
+    fi
+    if [ -n "$why" ]; then
+      bad=0
+      if [ "$RESTARTS" -ge "$MAX_RESTARTS" ] || ! restart_phone "$why"; then
+        fail_session "the phone stopped working and could not be restarted ($why)"; break
+      fi
+      last_rdy=$(date +%s); continue
+    fi
     kill -0 "$(cat "$L/cf.pid")" 2>/dev/null || { log "screen tunnel exited"; break; }
     if [ $(( now - last_chk )) -ge 60 ]; then
       last_chk=$now

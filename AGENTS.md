@@ -93,3 +93,7 @@ The same files are also uploaded as the workflow artifact `test-results`.
   excluded), so editing them doesn't force a ROM rebuild.
 - The live boot must stay identical to `scripts/ci/emulator-test.sh` (headless, same AVD config); that path is
   the one that boots. Debug a failed live boot from the `live-diag` artifact (or run with `debug: true`).
+- `status: live` means the phone is ready (boot animation gone, SystemUI up, an activity resumed), not just
+  `sys.boot_completed`. Keep `ready()` in `live.sh` as the single test for that; the in-session watchdog uses it.
+- noVNC's own loading screen (three small grey squares on dark grey, lighter curve bottom right) is the web page
+  still loading its JS, not the Android boot animation.

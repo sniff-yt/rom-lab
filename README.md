@@ -53,6 +53,11 @@ The **live** workflow (run by the Relay Code app from Settings › Cloud phone, 
 GitHub runner and keeps it online for 1–340 minutes:
 
 - **Screen:** noVNC in the browser (emulator window on Xvfb, x11vnc, websockify) through a cloudflared quick tunnel.
+  `scripts/ci/novnc-web.py` serves noVNC bundled into one minified file (esbuild; ~65 KB gzipped instead of ~59
+  files / 176 KB), so it loads on a slow phone connection, and adds a watchdog to `vnc.html`: while it is still
+  loading it shows "Loading the phone screen… N s", names a file that failed, and offers Reload (stock noVNC's
+  loading screen is just three grey squares on dark grey, which looked like a stuck boot). Stock noVNC stays at
+  `vnc_orig.html`.
 - **Agent API:** `scripts/ci/phone-api.py`, an adb HTTP API (stdlib Python) on a second tunnel. Every route except
   `GET /` needs the header `x-phone-key: <session password>`: `/status /screenshot /ui /tap /swipe /text /key
   /install /open /packages /shell`.
@@ -64,7 +69,14 @@ GitHub runner and keeps it online for 1–340 minutes:
   ROM is rebuilt only when `mods/` or the image scripts change.
 - **Boot:** the same path as the passing `test` workflow (`scripts/ci/emulator-test.sh`): headless emulator
   (`-no-window -gpu swiftshader_indirect -no-audio -no-boot-anim -camera-back none -accel on`, plus
-  `-memory 4096 -cores 4`), the same AVD config, and a wait for `sys.boot_completed` and `dev.bootcomplete` (600 s).
+  `-memory 4096 -cores 4`), the same AVD config, and a wait (600 s) until the phone is **ready**: `sys.boot_completed`
+  and `dev.bootcomplete` are 1, the boot animation has stopped, SystemUI runs and an activity is resumed on top.
+  Only then does the release say `status: live`. A cached snapshot that doesn't reach ready is deleted from the
+  cache and rebuilt by a cold boot; then the stock image, as before.
+- **Watchdog:** during the session the phone is checked every 30 s. If the emulator exits, hangs, or isn't ready for
+  3 checks in a row, it is restarted (snapshot, then cold boot, then stock) on the same display and tunnel, so the
+  URL doesn't change. The release keeps `status: live` and says `phone: restarting|ok` and `phone_note: <why>`;
+  after 4 failed restarts it reports `status: failed`.
   The screen reaches noVNC through **scrcpy** on the Xvfb display, so a display problem can't stop the boot.
   The old live workflow ran the emulator *windowed* on Xvfb with a different AVD; that is the suspected cause of
   the sessions that never showed a booted phone.

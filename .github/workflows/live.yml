@@ -59,6 +59,7 @@ env:
     libxcb-render-util0 libpulse0 libnss3 libxcomposite1 libxdamage1
   APT_REV: "v3"
   SCRCPY_VER: "3.3.1"
+  ESBUILD_VER: "0.25.12"
   DEBUG: ${{ inputs.debug && '1' || '0' }}
 
 jobs:
@@ -174,7 +175,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/cloudflared
-          key: cloudflared-${{ steps.keys.outputs.month }}-scrcpy-${{ env.SCRCPY_VER }}
+          key: cloudflared-${{ steps.keys.outputs.month }}-scrcpy-${{ env.SCRCPY_VER }}-esbuild-${{ env.ESBUILD_VER }}
 
       - name: Install cloudflared and scrcpy
         run: |
@@ -200,6 +201,15 @@ jobs:
           else
             echo "::warning::scrcpy unavailable: the phone boots but noVNC shows a blank display"
           fi
+          # esbuild bundles noVNC into one file so the screen loads fast on a phone (scripts/ci/novnc-web.py).
+          # Optional: without it the stock (many-file) noVNC is served.
+          E="$C/esbuild/node_modules/.bin/esbuild"
+          if [ ! -x "$E" ]; then
+            rm -rf "$C/esbuild"; mkdir -p "$C/esbuild"; echo '{"private":true}' > "$C/esbuild/package.json"
+            timeout 180 npm install --prefix "$C/esbuild" --no-audit --no-fund --silent "esbuild@$ESBUILD_VER" || rm -rf "$C/esbuild"
+          fi
+          if [ -x "$E" ] && "$E" --version; then echo "ESBUILD=$E" >> "$GITHUB_ENV"
+          else echo "::warning::esbuild unavailable: serving the stock multi-file noVNC"; fi
 
       # ---- screen, phone API and tunnels come up before the boot ----------------------------------------------
       - name: Display, VNC and tunnels
@@ -340,6 +350,7 @@ jobs:
       - name: Boot
         env:
           SNAPSHOT_CACHED: ${{ steps.avd.outputs.cache-hit }}
+          AVD_KEY: avd-${{ steps.keys.outputs.rom }}-emu-${{ steps.emuver.outputs.version }}-v1
         run: scripts/ci/live.sh boot
 
       - name: Go live
@@ -357,7 +368,9 @@ jobs:
           key: darkrom-${{ steps.keys.outputs.rom }}-sysimg-${{ env.SYSIMG_REL }}-v1
 
       - name: Save AVD snapshot
-        if: steps.avd.outputs.cache-hit != 'true' && env.SAVE_AVD == '1' && env.ROM_KIND == 'darkrom'
+        # SAVE_AVD=1 only for a snapshot that was just made and then restored to a ready phone; a bad cached
+        # snapshot is deleted by live.sh boot, so this can replace it in the same run.
+        if: env.SAVE_AVD == '1' && env.ROM_KIND == 'darkrom'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
@@ -378,7 +391,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/cloudflared
-          key: cloudflared-${{ steps.keys.outputs.month }}-scrcpy-${{ env.SCRCPY_VER }}
+          key: cloudflared-${{ steps.keys.outputs.month }}-scrcpy-${{ env.SCRCPY_VER }}-esbuild-${{ env.ESBUILD_VER }}
 
       - name: Free cache copies
         run: rm -rf ~/rom-cache ~/avd-cache
