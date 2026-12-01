@@ -80,3 +80,16 @@ The same files are also uploaded as the workflow artifact `test-results`.
 2. `boot` failed → read `emulator-tail.txt` / `logcat.txt.gz`. Usually the last change
    removed something needed or added a bad priv-app. Revert that change.
 3. A single check failed → fix that line in `mods/` and push again.
+
+## Live phone (`live.yml`)
+
+- `live.yml` is a remote phone for the Relay Code app, not a test. Don't start it unless asked; it holds a runner
+  for up to 340 min.
+- Renew (`renew: yes` in the `live-session` release) is for active use only, not 24/7. Never set up anything
+  that keeps it running unattended.
+- Never put `${{ inputs.pw }}` in env or a script: the password is read from `$GITHUB_EVENT_PATH` with jq and
+  masked first. Dispatch inputs are visible to anyone who can view the runs, so it must be a one-time password.
+- `scripts/ci/live.sh` and `scripts/ci/phone-api.py` are not part of the ROM cache key (`scripts/ci/**` is
+  excluded), so editing them doesn't force a ROM rebuild.
+- The live boot must stay identical to `scripts/ci/emulator-test.sh` (headless, same AVD config); that path is
+  the one that boots. Debug a failed live boot from the `live-diag` artifact (or run with `debug: true`).

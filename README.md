@@ -30,7 +30,8 @@ That build is not boot-tested.
 | `mods/overlay/` | files copied into `/system` (same folder layout) |
 | `mods/overlay-perms.txt` | optional mode / owner / SELinux label fixes |
 | `scripts/unpack`, `apply-mods`, `repack` | the image tools |
-| `.github/workflows/` | `test.yml` and `build-gsi.yml` |
+| `.github/workflows/` | `test.yml`, `build-gsi.yml` and `live.yml` |
+| `scripts/ci/live.sh`, `phone-api.py` | live phone session helper and its adb HTTP API |
 
 ## Run the scripts yourself (Linux)
 
@@ -45,5 +46,39 @@ erofs images need `sudo` (to keep file owners and SELinux labels).
 
 Only the `system` partition is changed. `product`, `vendor` and `system_ext`
 are left alone. The image is re-signed with a throwaway AVB key on each build.
+
+## Live phone
+
+The **live** workflow (run by the Relay Code app from Settings › Cloud phone, or by hand) boots DarkROM on a
+GitHub runner and keeps it online for 1–340 minutes:
+
+- **Screen:** noVNC in the browser (emulator window on Xvfb, x11vnc, websockify) through a cloudflared quick tunnel.
+- **Agent API:** `scripts/ci/phone-api.py`, an adb HTTP API (stdlib Python) on a second tunnel. Every route except
+  `GET /` needs the header `x-phone-key: <session password>`: `/status /screenshot /ui /tap /swipe /text /key
+  /install /open /packages /shell`.
+- **Status:** the body of the `live-session` prerelease (`status: building|booting|live|ended`, `url`, `api`,
+  `expires`, `renew`, `next_status`). Never the password.
+- **Fast starts:** apt debs, cloudflared, the emulator, the built DarkROM system dir (key: `mods/**` + `scripts/**`
+  minus `scripts/ci/**`, plus the system image) and the AVD quickboot snapshot (ROM hash + emulator version) are
+  cached. A warm start restores them and boots from the snapshot (cold boot if the snapshot will not load). The
+  ROM is rebuilt only when `mods/` or the image scripts change.
+- **Boot:** the same path as the passing `test` workflow (`scripts/ci/emulator-test.sh`): headless emulator
+  (`-no-window -gpu swiftshader_indirect -no-audio -no-boot-anim -camera-back none -accel on`, plus
+  `-memory 4096 -cores 4`), the same AVD config, and a wait for `sys.boot_completed` and `dev.bootcomplete` (600 s).
+  The screen reaches noVNC through **scrcpy** on the Xvfb display, so a display problem can't stop the boot.
+  The old live workflow ran the emulator *windowed* on Xvfb with a different AVD; that is the suspected cause of
+  the sessions that never showed a booted phone.
+- **Failures:** if DarkROM fails to build or boot, the stock Google image boots instead (`rom: stock`,
+  `rom_error: <why>`), so there is still a working phone. If that also fails: `status: failed`, `reason: <why>`.
+  Diagnostics (emulator `-verbose`, logcat tail, `adb devices`, getprop, a screenshot) are printed in the job log and
+  uploaded as the `live-diag` artifact. The `debug` input collects them for every boot.
+- **Stop:** cancel the run. A fresh start cancels any other live run.
+- **Extend:** the app writes `renew: yes`; 6 min before expiry the run dispatches the next one (max 5 renewals,
+  350 min per job). **Renew is for active use only, not a 24/7 phone**: every minute is billed runner time.
+
+**Password visibility:** `workflow_dispatch` inputs, including `pw`, can be seen by anyone who can view this
+repo's Actions runs. The workflow masks it in logs, but the input itself is not secret. The app therefore sends a
+random one-time password per session; rotate it every session and never reuse a real password here.
+`scripts/ci/live.sh` is the session helper (`publish state display urls boot golive serve shutdown`).
 
 See `AGENTS.md` for the rules the AI agent follows.
