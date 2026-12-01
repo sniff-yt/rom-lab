@@ -247,13 +247,14 @@ prop() { timeout 10 adb shell getprop "$1" 2>/dev/null | tr -d '\r'; }
 
 # Ready = really usable, not just "boot_completed": the boot animation has stopped, SystemUI runs and a window
 # (launcher or an app) is resumed on top. A phone stuck on the boot animation never passes this, so it is
-# never published as live (watchdog, Dark Dec 2026).
+# never published as live (watchdog, Dark Dec 2026). FallbackHome (the blank placeholder before the user unlocks)
+# does not count as a resumed activity.
 READY_WHY=""
 ready() {
   local out
   out="$(timeout 20 adb shell 'echo bc=$(getprop sys.boot_completed); echo dc=$(getprop dev.bootcomplete);
     echo ba=$(getprop init.svc.bootanim); echo bx=$(getprop service.bootanim.exit); echo ui=$(pidof com.android.systemui);
-    dumpsys activity activities 2>/dev/null | grep -m1 -E "topResumedActivity=ActivityRecord|ResumedActivity: ActivityRecord" | sed "s/^ */fw=/"' 2>/dev/null | tr -d '\r')"
+    dumpsys activity activities 2>/dev/null | grep -E "topResumedActivity=ActivityRecord|ResumedActivity: ActivityRecord" | grep -v FallbackHome | head -n1 | sed "s/^ */fw=/"' 2>/dev/null | tr -d '\r')"
   READY_WHY="$(printf '%s' "$out" | tr '\n' ' ' | cut -c1-200)"
   printf '%s\n' "$out" | grep -qx 'bc=1' || return 1
   printf '%s\n' "$out" | grep -qx 'dc=1' || return 1
