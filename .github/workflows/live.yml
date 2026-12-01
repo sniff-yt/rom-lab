@@ -1,32 +1,51 @@
 name: live
 
-# Builds DarkROM exactly like test.yml (same image tools, cache, SDK and
-# scripts/unpack + apply-mods + repack), boots it with KVM in a visible
-# emulator window on an Xvfb display, and serves that display in the browser
-# with noVNC (touch = click/drag, typing, the emulator toolbar has Back/Home).
-# A cloudflared quick tunnel (trycloudflare.com) exposes it; the VNC password
-# protects it. The tunnel URL (never the password) is published in the body of
-# the "live-session" prerelease, which the Relay Code app reads via the API.
-# Stop early by cancelling the run.
+# A remote DarkROM phone for the Relay Code app (Settings > Cloud phone) and its agent.
+#
+# Builds DarkROM exactly like test.yml (scripts/unpack + apply-mods + repack), but only when the ROM inputs
+# changed: the built system dir, the AVD quickboot snapshot, apt debs, cloudflared and the emulator are all
+# cached, so a warm start is "restore caches, snapshot boot". The emulator window sits on an Xvfb display
+# served by x11vnc + noVNC; scripts/ci/phone-api.py is an adb HTTP API for the agent. Two cloudflared quick
+# tunnels expose them. The tunnel URLs (never the password) go into the body of the "live-session" prerelease,
+# which the app polls:
+#
+#   status: building|booting|live|ended   run: <run id>   url: <noVNC>   api: <phone API>   expires: <UTC>
+#   renew: no|yes|dispatched|failed|limit   chain: <n>   next_status / next_run: the renewal run while it comes up
+#
+# The app sets "renew: yes" (Extend) and this run dispatches a follow-up run 6 min before it expires
+# (at most 5 in a row, 350 min per job). Renewal is for active use only, not a 24/7 phone.
+# Stop early by cancelling the run. A fresh start (no renew_of) cancels any other live run.
+#
+# SECURITY: workflow_dispatch inputs (including pw) are visible to anyone who can view this repo's runs.
+# The app sends a random one-time password per session; it is read from the event payload and masked
+# before anything else runs, and it is never passed through env or ${{ }} in a script.
 on:
   workflow_dispatch:
     inputs:
       minutes:
-        description: "How long to keep the phone online (max 120)"
+        description: "How long to keep the phone online (1-340)"
         type: number
-        default: 30
+        default: 60
       pw:
-        description: "VNC password, 8 chars (the app sends a random one). Empty = random, saved as a private artifact."
+        description: "One-time VNC / API password, 8 chars (the app sends a random one). Empty = random, saved as a private artifact."
         type: string
         default: ""
+      renew_of:
+        description: "Run id this run renews (set by live.sh, leave empty)"
+        type: string
+        default: ""
+      chain:
+        description: "Renewal count (set by live.sh)"
+        type: string
+        default: "0"
+      debug:
+        description: "Diagnostics for every boot (emulator -verbose, logcat, getprop) as the live-diag artifact"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
-  actions: read
-
-concurrency:
-  group: live
-  cancel-in-progress: true
+  actions: write
 
 env:
   SYSIMG_PKG: "system-images;android-34;google_apis;x86_64"
@@ -34,23 +53,33 @@ env:
   BOOT_TIMEOUT: "600"
   GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
   GH_REPO: ${{ github.repository }}
+  APT_PKGS: >-
+    e2fsprogs android-sdk-libsparse-utils erofs-utils attr xvfb x11vnc novnc websockify openbox x11-utils
+    libxcb-cursor0 libxkbcommon-x11-0 libxcb-xinerama0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1
+    libxcb-render-util0 libpulse0 libnss3 libxcomposite1 libxdamage1
+  APT_REV: "v2"
+  SCRCPY_VER: "3.3.1"
+  DEBUG: ${{ inputs.debug && '1' || '0' }}
 
 jobs:
   live:
     runs-on: ubuntu-latest
-    timeout-minutes: 170
+    timeout-minutes: 355
     steps:
-      - name: Password
-        env:
-          IN_PW: ${{ inputs.pw }}
+      - name: Password (masked first)
         run: |
           set -euo pipefail
-          pw="$IN_PW"
-          if [ -z "$pw" ]; then pw="$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 8)"; echo "GEN_PW=1" >> "$GITHUB_ENV"; fi
+          echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+          pw="$(jq -r '.inputs.pw // ""' "$GITHUB_EVENT_PATH")"
+          if [ -z "$pw" ]; then
+            pw="$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 8 || true)"
+            echo "GEN_PW=1" >> "$GITHUB_ENV"
+          fi
           echo "::add-mask::$pw"
-          mkdir -p "$RUNNER_TEMP/live"
-          printf '%s' "$pw" > "$RUNNER_TEMP/live/pw"
-          chmod 600 "$RUNNER_TEMP/live/pw"
+          L="$RUNNER_TEMP/live"; mkdir -p "$L"; echo "L=$L" >> "$GITHUB_ENV"
+          umask 077
+          printf '%s' "$pw" > "$L/pw"
+          unset pw
 
       - name: Upload generated password (private artifact)
         if: env.GEN_PW == '1'
@@ -60,76 +89,208 @@ jobs:
           path: ${{ runner.temp }}/live/pw
           retention-days: 1
 
-      - name: Publish status building
-        run: |
-          gh release delete live-session --yes --cleanup-tag 2>/dev/null || true
-          gh release create live-session --target "$GITHUB_SHA" --prerelease --title "live-session (building)" \
-            --notes "$(printf 'status: building\nrun: %s\nurl: \n' "$GITHUB_RUN_ID")"
-
       - uses: actions/checkout@v4
 
-      - name: Install image tools
+      - name: Session
+        env:
+          RENEW_OF_IN: ${{ inputs.renew_of }}
+          CHAIN_IN: ${{ inputs.chain }}
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q e2fsprogs android-sdk-libsparse-utils erofs-utils attr \
-            xvfb x11vnc novnc websockify openbox \
-            libxcb-cursor0 libxkbcommon-x11-0 libxcb-xinerama0 libxcb-icccm4 libxcb-image0 \
-            libxcb-keysyms1 libxcb-render-util0 libpulse0 libnss3 libxcomposite1 libxdamage1
-          curl -fsSL -o "$RUNNER_TEMP/cloudflared.deb" \
-            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
-          sudo dpkg -i "$RUNNER_TEMP/cloudflared.deb"
+          set -uo pipefail
+          r="$RENEW_OF_IN"; case "$r" in *[!0-9]*) r="";; esac
+          c="$CHAIN_IN"; case "$c" in ''|*[!0-9]*) c=0;; esac
+          { echo "RENEW_OF=$r"; echo "CHAIN=$c"; } >> "$GITHUB_ENV"
+          chmod +x scripts/ci/live.sh
+          if [ -z "$r" ]; then
+            # A fresh start replaces every other live run (renewals overlap on purpose, so no concurrency group).
+            gh run list --workflow live.yml --limit 50 --json databaseId,status \
+              -q '.[] | select(.status != "completed") | .databaseId' | while read -r id; do
+                [ "$id" = "$GITHUB_RUN_ID" ] || { echo "cancelling live run $id"; gh run cancel "$id" || true; }
+              done
+            gh release delete live-session --yes --cleanup-tag 2>/dev/null || true
+            gh release create live-session --target "$GITHUB_SHA" --prerelease --title "live-session (building)" \
+              --notes "$(printf 'status: building\nrun: %s\n' "$GITHUB_RUN_ID")"
+          else
+            gh release view live-session >/dev/null 2>&1 || gh release create live-session --target "$GITHUB_SHA" \
+              --prerelease --title "live-session (building)" --notes "$(printf 'status: building\nrun: %s\n' "$GITHUB_RUN_ID")"
+            RENEW_OF="$r" scripts/ci/live.sh state building
+          fi
 
-      - name: Free disk space
+      - name: Cache keys
+        id: keys
         run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
-          df -h / /mnt || true
+          {
+            echo "month=$(date -u +%Y-%m)"
+            echo "rom=${{ hashFiles('mods/**', 'scripts/**', '!scripts/ci/**') }}"
+          } >> "$GITHUB_OUTPUT"
+          WORK_ROOT=/mnt/darkrom
+          if ! sudo mkdir -p "$WORK_ROOT" 2>/dev/null; then WORK_ROOT="$RUNNER_TEMP/darkrom"; fi
+          sudo chown "$(id -u):$(id -g)" "$WORK_ROOT" 2>/dev/null || mkdir -p "$WORK_ROOT"
+          { echo "WORK_ROOT=$WORK_ROOT"; echo "MODSYS=$WORK_ROOT/sysimg"; } >> "$GITHUB_ENV"
+
+      # ---- packages ------------------------------------------------------------------------------------------
+      - name: Restore apt debs
+        id: apt
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/apt-debs
+          key: apt-${{ env.ImageOS }}-${{ env.APT_REV }}
+
+      - name: Install apt packages
+        run: |
+          set -euo pipefail
+          D="$HOME/apt-debs"; mkdir -p "$D/partial"
+          read -r -a pk <<< "$APT_PKGS"
+          if [ "${{ steps.apt.outputs.cache-hit }}" = true ] && \
+             sudo dpkg -i --skip-same-version "$D"/*.deb >/dev/null 2>&1 && \
+             dpkg-query -W "${pk[@]}" >/dev/null 2>&1; then
+            echo "apt: installed from cache"
+          else
+            sudo apt-get update -q
+            sudo apt-get install -y -q --no-install-recommends -o Dir::Cache::archives="$D" "${pk[@]}"
+            echo "APT_SAVE=1" >> "$GITHUB_ENV"
+          fi
+          sudo rm -rf "$D/partial" "$D/lock"; sudo chown -R "$(id -u):$(id -g)" "$D"
+
+      - name: Restore cloudflared and scrcpy
+        id: cf
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/cloudflared
+          key: cloudflared-${{ steps.keys.outputs.month }}-scrcpy-${{ env.SCRCPY_VER }}
+
+      - name: Install cloudflared and scrcpy
+        run: |
+          set -euo pipefail
+          C=~/cloudflared; mkdir -p "$C"
+          if [ ! -x "$C/cloudflared" ]; then
+            curl -fsSL -o "$C/cloudflared" \
+              https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+            chmod +x "$C/cloudflared"
+          fi
+          sudo install -m 755 "$C/cloudflared" /usr/local/bin/cloudflared
+          cloudflared --version
+          # scrcpy mirrors the headless emulator onto the VNC display. Optional: without it the agent API still works.
+          if [ ! -x "$C/scrcpy/scrcpy" ]; then
+            rm -rf "$C/scrcpy"; mkdir -p "$C/scrcpy"
+            curl -fsSL "https://github.com/Genymobile/scrcpy/releases/download/v$SCRCPY_VER/scrcpy-linux-x86_64-v$SCRCPY_VER.tar.gz" \
+              | tar -xz -C "$C/scrcpy" --strip-components=1 || rm -rf "$C/scrcpy"
+          fi
+          if [ -x "$C/scrcpy/scrcpy" ]; then
+            { echo "SCRCPY=$C/scrcpy/scrcpy"; echo "SCRCPY_SERVER_PATH=$C/scrcpy/scrcpy-server"; } >> "$GITHUB_ENV"
+          elif sudo apt-get install -y -q --no-install-recommends scrcpy; then
+            echo "SCRCPY=$(command -v scrcpy)" >> "$GITHUB_ENV"
+          else
+            echo "::warning::scrcpy unavailable: the phone boots but noVNC shows a blank display"
+          fi
+
+      # ---- screen, phone API and tunnels come up before the boot ----------------------------------------------
+      - name: Display, VNC and tunnels
+        run: |
+          scripts/ci/live.sh display
+          scripts/ci/live.sh urls
 
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
-            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-          ls -l /dev/kvm || echo "no /dev/kvm on this runner"
+          for _ in 1 2 3 4 5; do [ -w /dev/kvm ] && break; sleep 1; done
+          ls -l /dev/kvm || true
+          if command -v kvm-ok >/dev/null; then kvm-ok || true; fi
+          if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then echo "KVM ok"
+          else echo "::warning::/dev/kvm is not usable on this runner: the emulator runs without acceleration and will probably not boot in time"; fi
+
+      # ---- emulator + platform-tools ----------------------------------------------------------------------------
+      - name: Restore emulator
+        id: emu
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/sdk-cache
+          key: emulator-${{ env.ImageOS }}-${{ steps.keys.outputs.month }}
+
+      - name: Install emulator and platform-tools
+        id: emuver
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          echo "SDK=$SDK" >> "$GITHUB_ENV"
+          if [ -x "$HOME/sdk-cache/emulator/emulator" ] && [ -x "$HOME/sdk-cache/platform-tools/adb" ]; then
+            for p in emulator platform-tools; do sudo rm -rf "${SDK:?}/$p"; mv "$HOME/sdk-cache/$p" "$SDK/$p"; done
+            echo "emulator: from cache"
+          else
+            SM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+            yes | "$SM" --licenses >/dev/null || true
+            "$SM" --install emulator platform-tools >/dev/null
+            rm -rf "$HOME/sdk-cache"; mkdir -p "$HOME/sdk-cache"
+            cp -a "$SDK/emulator" "$SDK/platform-tools" "$HOME/sdk-cache/"
+            echo "EMU_SAVE=1" >> "$GITHUB_ENV"
+          fi
+          v="$(sed -n 's/^Pkg.Revision=//p' "$SDK/emulator/source.properties" | tr -d '\r')"
+          echo "version=${v:-unknown}" >> "$GITHUB_OUTPUT"
+          { echo "$SDK/emulator"; echo "$SDK/platform-tools"; } >> "$GITHUB_PATH"
+
+      - name: Save emulator
+        if: env.EMU_SAVE == '1'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/sdk-cache
+          key: emulator-${{ env.ImageOS }}-${{ steps.keys.outputs.month }}
+
+      # ---- DarkROM (built only on a cache miss) -------------------------------------------------------------------
+      - name: Restore DarkROM build
+        id: rom
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/rom-cache
+          key: darkrom-${{ steps.keys.outputs.rom }}-sysimg-${{ env.SYSIMG_REL }}-v1
+
+      - name: Unpack cached DarkROM
+        id: unpack
+        if: steps.rom.outputs.cache-hit == 'true'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          rm -rf "$MODSYS"
+          tar -xSf ~/rom-cache/darkrom.tar -C "$WORK_ROOT"
+          rm -f ~/rom-cache/darkrom.tar
+          ls -la "$MODSYS"
+
+      - name: Free disk space
+        if: steps.rom.outputs.cache-hit != 'true'
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          df -h / /mnt || true
 
       - name: Restore cached emulator system image
-        id: cache
+        if: steps.rom.outputs.cache-hit != 'true'
+        id: sysimg
         uses: actions/cache/restore@v4
         with:
           path: ~/sysimg-cache
           key: sysimg-${{ env.SYSIMG_REL }}-v1
 
-      - name: Install SDK packages
+      - name: Stock system image (DarkROM base and boot fallback)
+        if: steps.rom.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-          echo "SDK=$SDK" >> "$GITHUB_ENV"
           SM="$SDK/cmdline-tools/latest/bin/sdkmanager"
-          yes | "$SM" --licenses >/dev/null || true
-          "$SM" --install emulator platform-tools >/dev/null
           if [ -d "$HOME/sysimg-cache/x86_64" ]; then
-            echo "using cached system image"
-            mkdir -p "$SDK/$(dirname "$SYSIMG_REL")"
-            rm -rf "${SDK:?}/$SYSIMG_REL"
+            mkdir -p "$SDK/$(dirname "$SYSIMG_REL")"; rm -rf "${SDK:?}/$SYSIMG_REL"
             cp -a "$HOME/sysimg-cache/x86_64" "$SDK/$SYSIMG_REL"
           else
+            yes | "$SM" --licenses >/dev/null || true
             "$SM" --install "$SYSIMG_PKG" >/dev/null
-            mkdir -p "$HOME/sysimg-cache"
-            cp -a "$SDK/$SYSIMG_REL" "$HOME/sysimg-cache/x86_64"
           fi
-          {
-            echo "$SDK/emulator"
-            echo "$SDK/platform-tools"
-          } >> "$GITHUB_PATH"
 
       - name: Build DarkROM image
+        id: build
+        if: steps.rom.outputs.cache-hit != 'true'
+        continue-on-error: true
         run: |
           set -euo pipefail
-          WORK_ROOT=/mnt/darkrom
-          if ! sudo mkdir -p "$WORK_ROOT" 2>/dev/null; then WORK_ROOT="$RUNNER_TEMP/darkrom"; fi
-          sudo chown "$(id -u):$(id -g)" "$WORK_ROOT" 2>/dev/null || mkdir -p "$WORK_ROOT"
-          WD="$WORK_ROOT/wd"; MODSYS="$WORK_ROOT/sysimg"; SYSIMG_DIR="$SDK/$SYSIMG_REL"
-          echo "MODSYS=$MODSYS" >> "$GITHUB_ENV"
+          WD="$WORK_ROOT/wd"; SYSIMG_DIR="$SDK/$SYSIMG_REL"
           scripts/unpack "$SYSIMG_DIR/system.img" "$WD"
           scripts/apply-mods "$WD" mods
           rm -rf "$MODSYS"; mkdir -p "$MODSYS"
@@ -141,116 +302,88 @@ jobs:
           done
           scripts/repack "$WD" "$MODSYS/system.img"
           rm -rf "$WD"
+          mkdir -p ~/rom-cache
+          tar -cSf ~/rom-cache/darkrom.tar -C "$WORK_ROOT" sysimg
+          du -h --apparent-size ~/rom-cache/darkrom.tar
 
-      - name: Boot emulator
+      - name: Record a DarkROM build failure (the stock image boots instead)
+        if: steps.build.outcome == 'failure' || steps.unpack.outcome == 'failure'
         run: |
-          set -euo pipefail
-          gh release edit live-session --title "live-session (booting)" \
-            --notes "$(printf 'status: booting\nrun: %s\nurl: \n' "$GITHUB_RUN_ID")" || true
-          export ANDROID_AVD_HOME="$HOME/.android/avd"; echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
-          AVD_DIR="$ANDROID_AVD_HOME/darkrom.avd"; mkdir -p "$AVD_DIR"
-          printf 'avd.ini.encoding=UTF-8\npath=%s\npath.rel=avd/darkrom.avd\ntarget=34\n' "$AVD_DIR" > "$ANDROID_AVD_HOME/darkrom.ini"
-          cat > "$AVD_DIR/config.ini" <<EOF
-          AvdId=darkrom
-          avd.ini.displayname=darkrom
-          abi.type=x86_64
-          hw.cpu.arch=x86_64
-          hw.cpu.ncore=4
-          image.sysdir.1=$MODSYS/
-          tag.id=google_apis
-          target=34
-          PlayStore.enabled=false
-          hw.ramSize=3072
-          disk.dataPartition.size=4G
-          hw.gpu.enabled=yes
-          hw.gpu.mode=swiftshader_indirect
-          hw.keyboard=yes
-          hw.mainKeys=no
-          hw.lcd.width=720
-          hw.lcd.height=1600
-          hw.lcd.density=320
-          hw.audioInput=no
-          hw.audioOutput=no
-          showDeviceFrame=no
-          EOF
-          sed -i 's/^ *//' "$AVD_DIR/config.ini"
-          # Visible window on a virtual display, so noVNC can show and drive it.
-          Xvfb :1 -screen 0 900x1700x24 -nolisten tcp > "$RUNNER_TEMP/live/xvfb.log" 2>&1 &
-          sleep 2
-          DISPLAY=:1 openbox > /dev/null 2>&1 &
-          ACCEL=(-accel on); [ -w /dev/kvm ] || ACCEL=(-accel off)
-          DISPLAY=:1 nohup emulator -avd darkrom -sysdir "$MODSYS" -gpu swiftshader_indirect -no-snapshot \
-            -no-audio -no-boot-anim -camera-back none -camera-front none -wipe-data "${ACCEL[@]}" \
-            > "$RUNNER_TEMP/live/emulator.log" 2>&1 &
-          echo $! > "$RUNNER_TEMP/live/emu.pid"
-          adb start-server >/dev/null 2>&1
-          start=$(date +%s)
-          until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; do
-            kill -0 "$(cat "$RUNNER_TEMP/live/emu.pid")" || { tail -n 80 "$RUNNER_TEMP/live/emulator.log"; exit 1; }
-            [ $(( $(date +%s) - start )) -lt "$BOOT_TIMEOUT" ] || { echo "boot timeout"; tail -n 80 "$RUNNER_TEMP/live/emulator.log"; exit 1; }
-            sleep 5
-          done
-          echo "boot completed in $(( $(date +%s) - start ))s"
-          adb shell svc power stayon true || true
-          adb shell settings put system screen_off_timeout 2147483647 || true
-          adb shell input keyevent 224 || true
-          adb shell wm dismiss-keyguard || true
-          adb shell input keyevent 3 || true
+          echo "ROM_ERROR=DarkROM build failed (unpack / apply-mods / repack): see the Build DarkROM image step" >> "$GITHUB_ENV"
+          echo "::error::DarkROM build failed; the live phone falls back to the stock image"
 
-      - name: Start remote screen and tunnel
-        run: |
-          set -euo pipefail
-          L="$RUNNER_TEMP/live"
-          x11vnc -storepasswd "$(cat "$L/pw")" "$L/vncpass" >/dev/null 2>&1
-          x11vnc -display :1 -rfbauth "$L/vncpass" -localhost -forever -shared -noxdamage -rfbport 5900 \
-            -bg -o "$L/x11vnc.log"
-          websockify --web /usr/share/novnc 127.0.0.1:6080 127.0.0.1:5900 > "$L/websockify.log" 2>&1 &
-          sleep 2
-          curl -fsS -o /dev/null http://127.0.0.1:6080/vnc.html
-          cloudflared tunnel --no-autoupdate --url http://127.0.0.1:6080 > "$L/cloudflared.log" 2>&1 &
-          echo $! > "$L/cf.pid"
-          url=""
-          for _ in $(seq 1 60); do
-            url="$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$L/cloudflared.log" | head -n1 || true)"
-            [ -n "$url" ] && break; sleep 2
-          done
-          [ -n "$url" ] || { cat "$L/cloudflared.log"; exit 1; }
-          # wait until the edge actually serves it
-          for _ in $(seq 1 30); do curl -fsS -o /dev/null "$url/vnc.html" && break; sleep 2; done
-          echo "LIVE_URL=$url" >> "$GITHUB_ENV"
+      # ---- boot ------------------------------------------------------------------------------------------------
+      - name: Restore AVD snapshot
+        id: avd
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/avd-cache
+          key: avd-${{ steps.keys.outputs.rom }}-emu-${{ steps.emuver.outputs.version }}-v1
+
+      - name: Boot
+        env:
+          SNAPSHOT_CACHED: ${{ steps.avd.outputs.cache-hit }}
+        run: scripts/ci/live.sh boot
+
+      - name: Go live
+        env:
+          MINUTES: ${{ inputs.minutes }}
+        run: scripts/ci/live.sh golive "$MINUTES"
+
+      # Caches are saved while the phone is already usable.
+      - name: Save DarkROM build
+        if: steps.build.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ~/rom-cache
+          key: darkrom-${{ steps.keys.outputs.rom }}-sysimg-${{ env.SYSIMG_REL }}-v1
+
+      - name: Save AVD snapshot
+        if: steps.avd.outputs.cache-hit != 'true' && env.SAVE_AVD == '1' && env.ROM_KIND == 'darkrom'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ~/avd-cache
+          key: avd-${{ steps.keys.outputs.rom }}-emu-${{ steps.emuver.outputs.version }}-v1
+
+      - name: Save apt debs
+        if: env.APT_SAVE == '1'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ~/apt-debs
+          key: apt-${{ env.ImageOS }}-${{ env.APT_REV }}
+
+      - name: Save cloudflared
+        if: steps.cf.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ~/cloudflared
+          key: cloudflared-${{ steps.keys.outputs.month }}-scrcpy-${{ env.SCRCPY_VER }}
+
+      - name: Free cache copies
+        run: rm -rf ~/rom-cache ~/avd-cache
 
       - name: Live
         env:
           MINUTES: ${{ inputs.minutes }}
-        run: |
-          set -uo pipefail
-          m="${MINUTES:-30}"; m="${m%%.*}"
-          case "$m" in ''|*[!0-9]*) m=30;; esac
-          [ "$m" -ge 1 ] || m=1; [ "$m" -le 120 ] || m=120
-          until_ts=$(( $(date +%s) + m * 60 ))
-          view="$LIVE_URL/vnc.html?autoconnect=1&resize=scale&reconnect=1&show_dot=1"
-          gh release edit live-session --title "live-session (live)" --notes "$(printf 'status: live\nrun: %s\nurl: %s\nexpires: %s\n' \
-            "$GITHUB_RUN_ID" "$view" "$(date -u -d "@$until_ts" +%Y-%m-%dT%H:%M:%SZ)")"
-          {
-            echo "## DarkROM live session"
-            echo
-            echo "- URL: $view (password: the one the app sent)"
-            echo "- Online for $m min, until $(date -u -d "@$until_ts" +%H:%M) UTC. Cancel the run to stop early."
-          } >> "$GITHUB_STEP_SUMMARY"
-          echo "live at $view for $m min"
-          while [ "$(date +%s)" -lt "$until_ts" ]; do
-            kill -0 "$(cat "$RUNNER_TEMP/live/emu.pid")" 2>/dev/null || { echo "emulator exited"; break; }
-            kill -0 "$(cat "$RUNNER_TEMP/live/cf.pid")" 2>/dev/null || { echo "tunnel exited"; break; }
-            sleep 20
-          done
+        run: scripts/ci/live.sh serve "$MINUTES"
+
+      - name: Publish failure
+        if: failure()
+        run: scripts/ci/live.sh fail "a workflow step failed before the phone was live (run $GITHUB_RUN_ID)"
+
+      - name: Upload boot diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-diag
+          path: ${{ runner.temp }}/live-diag
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Shut down
         if: always()
-        run: |
-          gh release edit live-session --title "live-session (ended)" \
-            --notes "$(printf 'status: ended\nrun: %s\nurl: \n' "$GITHUB_RUN_ID")" || true
-          adb emu kill >/dev/null 2>&1 || true
-          pkill cloudflared || true
-          pkill -f websockify || true
-          pkill x11vnc || true
-          pkill Xvfb || true
+        run: scripts/ci/live.sh shutdown
