@@ -55,7 +55,25 @@ async def handle(cr, cw, api, web):
         finally:
             cw.close()
         return
-    bw.write(first)
+    # Read the headers. cloudflared keeps origin connections alive and reuses them, and phone-api.py speaks
+    # HTTP/1.1 keep-alive, so without this a pooled connection that started on /api would carry later /vnc.html
+    # requests to the API (live #8). Plain requests get "Connection: close" (one request per connection, routed
+    # on its own path); websocket upgrades pass through untouched.
+    hdrs = []
+    try:
+        while True:
+            line = await asyncio.wait_for(cr.readline(), 30)
+            if not line or line in (b"\r\n", b"\n"):
+                break
+            hdrs.append(line)
+    except Exception:
+        bw.close(); cw.close()
+        return
+    upgrade = any(h.lower().startswith(b"upgrade:") for h in hdrs)
+    if not upgrade:
+        hdrs = [h for h in hdrs if not h.lower().startswith((b"connection:", b"keep-alive:"))]
+        hdrs.append(b"Connection: close\r\n")
+    bw.write(first + b"".join(hdrs) + b"\r\n")
     await asyncio.gather(pipe(cr, bw), pipe(br, cw))
 
 
