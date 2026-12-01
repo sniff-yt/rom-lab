@@ -57,7 +57,7 @@ env:
     e2fsprogs android-sdk-libsparse-utils erofs-utils attr xvfb x11vnc novnc websockify openbox x11-utils
     libxcb-cursor0 libxkbcommon-x11-0 libxcb-xinerama0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1
     libxcb-render-util0 libpulse0 libnss3 libxcomposite1 libxdamage1
-  APT_REV: "v2"
+  APT_REV: "v3"
   SCRCPY_VER: "3.3.1"
   DEBUG: ${{ inputs.debug && '1' || '0' }}
 
@@ -146,8 +146,25 @@ jobs:
              dpkg-query -W "${pk[@]}" >/dev/null 2>&1; then
             echo "apt: installed from cache"
           else
-            sudo apt-get update -q
-            sudo apt-get install -y -q --no-install-recommends -o Dir::Cache::archives="$D" "${pk[@]}"
+            # Ubuntu mirrors sometimes stall (Dec 2026: "Could not wait for server fd"),
+            # so use short timeouts, retries, and a fallback mirror.
+            AO=(-o Acquire::Retries=5 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20
+                -o APT::Sandbox::User=root -o Dir::Cache::archives="$D")
+            ok=0
+            for i in 1 2 3; do
+              sudo timeout 300 apt-get update -q "${AO[@]}" || true
+              if sudo timeout 600 apt-get install -y -q --no-install-recommends --fix-missing "${AO[@]}" "${pk[@]}"; then
+                ok=1; break
+              fi
+              echo "::warning::apt install attempt $i failed; retrying"
+              if [ "$i" = 2 ]; then
+                # switch every source to the main archive mirror
+                sudo sed -i -E 's#https?://(security|azure\.archive)\.ubuntu\.com#http://archive.ubuntu.com#g' \
+                  /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/apt-mirrors.txt 2>/dev/null || true
+              fi
+              sleep 10
+            done
+            [ "$ok" = 1 ] || { echo "::error::apt install failed after 3 attempts (mirror outage)"; exit 1; }
             echo "APT_SAVE=1" >> "$GITHUB_ENV"
           fi
           sudo rm -rf "$D/partial" "$D/lock"; sudo chown -R "$(id -u):$(id -g)" "$D"
