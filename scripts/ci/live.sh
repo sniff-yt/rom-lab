@@ -314,6 +314,16 @@ kill_emu() {
   true
 }
 
+# A snapshot restore can leave "Pixel Launcher isn't responding" on screen (seen after a watchdog restart).
+# Closing system dialogs dismisses it (like "Wait"), then go home. Returns 0 if one was cleared.
+clear_anr() {
+  timeout 15 adb shell dumpsys window windows 2>/dev/null | grep -q 'Application Not Responding' || return 1
+  log "clearing an 'isn't responding' dialog"
+  timeout 15 adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS >/dev/null 2>&1
+  sleep 3; timeout 10 adb shell input keyevent 3 >/dev/null 2>&1
+  return 0
+}
+
 post_boot() {
   timeout 60 adb wait-for-device >/dev/null 2>&1
   adb shell input keyevent 224 || true          # wake
@@ -322,6 +332,7 @@ post_boot() {
   adb shell svc power stayon true || true
   adb shell settings put system screen_off_timeout 2147483647 || true
   adb shell input keyevent 3 || true            # home
+  sleep 5; clear_anr || true
 }
 
 # Save the "live" quickboot snapshot of a freshly booted DarkROM and pack the AVD for actions/cache.
@@ -516,7 +527,7 @@ serve() {
     if ! emu_alive; then why="emulator exited"
     elif [ $(( now - last_rdy )) -ge 30 ]; then
       last_rdy=$now
-      if ready; then bad=0; else bad=$(( bad + 1 )); log "phone check $bad/3 failed: $READY_WHY"; fi
+      if ready; then bad=0; clear_anr || true; else bad=$(( bad + 1 )); log "phone check $bad/3 failed: $READY_WHY"; fi
       [ "$bad" -ge 3 ] && why="not ready for 3 checks: $READY_WHY"
     fi
     if [ -n "$why" ]; then
